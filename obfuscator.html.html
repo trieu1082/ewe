@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8"/>
+<title>Multi-layer Lua Obfuscator (max 20 layers) — compact attempt</title>
+<style>
+  body{font-family:system-ui,Segoe UI,Roboto,Arial;margin:18px}
+  textarea{width:100%;box-sizing:border-box;font-family:monospace}
+  input,button{padding:6px 10px;margin:6px 4px}
+  label{display:block;margin-top:8px}
+  .hint{font-size:0.9em;color:#444}
+  .timer{font-size:0.95em;color:#111;margin-left:6px}
+  .status{font-size:0.9em;color:#666;margin-top:6px}
+  .progressWrap{margin-top:8px}
+  .progressBar{width:100%;height:12px;background:#eee;border-radius:6px;overflow:hidden}
+  .progressFill{height:100%;background:#4caf50;width:0%;}
+  .small{font-size:0.9em;color:#333}
+</style>
+</head>
+<body>
+  <h2>Multi-layer Lua Obfuscator — tối đa 20 lớp</h2>
+  <p class="hint">Mỗi lớp sẽ giải mã lớp tiếp theo bằng loadstring; càng xuống sâu biểu thức càng phức tạp. Output là 1 dòng Lua.</p>
+
+<label>Mã Lua gốc (dán vào):</label>
+  <textarea id="input" rows="10" placeholder="Dán mã Lua gốc..."></textarea>
+
+<label>Upload file Lua:</label> <input id="fileInput" type="file" accept=".lua,.txt" />
+
+<label>Tối đa lớp (max layers, mặc định 20):</label> <input id="maxLayers" type="number" value="20" min="1" max="20"/>
+
+<label>Base min terms (mỗi helper tối thiểu ở lớp đầu, mặc định 80):</label> <input id="baseMin" type="number" value="80" min="10" max="200"/>
+
+<div class="hint">Số lớp mặc định dựa theo độ dài mã: layers = min(maxLayers, ceil(len/12)).</div>
+
+<label style="margin-top:6px"><input type="checkbox" id="compactMode"/> Bật chế độ giảm kích thước (compact) & auto‑tune để cố giảm ~50%</label>
+<div class="small">Khi bật, chương trình sẽ thử tối đa 5 lần với cấu hình càng lúc càng “gọn” để đạt giảm 50% (nếu khả thi).</div>
+
+<button id="obfBtn">Obfuscate (multi-layer)</button>
+<button id="downloadBtn" onclick="downloadOutput()">Download result</button>
+
+<div class="progressWrap">
+  <div class="progressBar"><div id="progressFill" class="progressFill"></div></div>
+  <div class="status" id="status">Trạng thái: chờ</div>
+  <div class="timer" id="timeDisplay">Elapsed: 0.000 s — Remaining (est): 0.000 s</div>
+  <div class="small" id="reductionInfo"></div>
+</div>
+
+<h3>Lua multi-layer Output (ONE LINE):</h3>
+<textarea id="output" rows="12" readonly></textarea>
+<p><em>Ghi chú: mã rất dài — dùng editor hỗ trợ. loadstring phải được cho phép để chạy.</em></p>
+
+<script>
+// ---------- Utilities ----------
+function randInt(min,max){ return Math.floor(Math.random()*(max-min+1))+min; }
+function choose(arr){ return arr[randInt(0,arr.length-1)]; }
+function makeVName(index){
+  const letters="abcdefghijklmnopqrstuvwxyz";
+  const base=letters[(index-1) % letters.length];
+  const suffix=Math.floor((index-1)/letters.length);
+  return base + (suffix>0 ? suffix : "");
+}
+
+// ---------- Build long numeric expression equal to value with minTerms ops ----------
+function makeTailTerm(){
+  const types=['add_const','sub_const','add_mul','sub_mul','add_div','sub_div'];
+  const t = choose(types);
+  if(t==='add_const'){ const v=randInt(1,20); return {str:"+ "+v, val:v, ops:1}; }
+  if(t==='sub_const'){ const v=randInt(1,20); return {str:"- "+v, val:-v, ops:1}; }
+  if(t==='add_mul'){ const a=randInt(2,9), b=randInt(2,9); return {str:"+ "+a+" * "+b, val:a*b, ops:2}; }
+  if(t==='sub_mul'){ const a=randInt(2,9), b=randInt(2,9); return {str:"- "+a+" * "+b, val:-(a*b), ops:2}; }
+  const e=randInt(2,8), q=randInt(1,8), d=q*e;
+  if(Math.random()<0.5) return {str:"+ "+d+" / "+e, val:q, ops:2};
+  return {str:"- "+d+" / "+e, val:-q, ops:2};
+}
+
+function makeLongExpr(value, minTerms){
+  const tails=[]; let tailSum=0, ops=0, safety=0;
+  while(ops < minTerms && safety < Math.max(10000, minTerms*20)){
+    safety++; const t = makeTailTerm(); tails.push(t.str); tailSum += t.val; ops += Math.max(1,t.ops);
+  }
+  const A = value - tailSum;
+  const headParts = []; let rem = A; const maxPart = 40;
+  while(Math.abs(rem) > maxPart){
+    const part = rem > 0 ? Math.min(maxPart, rem) : Math.max(-maxPart, rem);
+    headParts.push((part>=0?"+ ":"- ") + Math.abs(part));
+    rem = rem - part;
+  }
+  headParts.push((rem>=0?"+ ":"- ") + Math.abs(rem));
+  return "(0 " + headParts.join(" ") + (tails.length ? " " + tails.join(" ") : "") + ")";
+}
+
+// ---------- Build layer (with compact option) ----------
+function buildLayerFromString(plainStr, layerIndex, minTerms, compact){
+  const chars = Array.from(plainStr);
+  // compact: use larger chunk sizes (fewer chunks -> fewer variables), else default smaller chunks
+  const chunkDiv = compact ? Math.max(1, Math.floor(12 + Math.random()*20)) : Math.max(1, Math.floor(6 + Math.random()*6));
+  const chunks = Math.max(1, Math.ceil(chars.length / chunkDiv));
+  const chunkSize = Math.ceil(chars.length / chunks);
+  const keys = []; const chunkTokens = [];
+  for(let i=0;i<chunks;i++){
+    const m = 3 + i*2 + (i%3) + layerIndex;
+    const o = 10 + ((i*11 + layerIndex*7) % 97);
+    keys.push({m:m,o:o});
+    const part = chars.slice(i*chunkSize, (i+1)*chunkSize);
+    const tokens = part.map(c => c.codePointAt(0) * m + o);
+    chunkTokens.push(tokens);
+  }
+
+  const helperDefs=[]; const varDefs=[]; const decodeBlocks=[];
+  let helperCounter=1; let vCounter=0;
+
+  for(let ci=0; ci<chunkTokens.length; ci++){
+    const tokens = chunkTokens[ci];
+    // compact: minimize number of helpers per chunk
+    const helperCountForChunk = compact ? Math.max(1, Math.min(2, Math.floor(tokens.length / 3) + 1)) : Math.max(1, Math.min(4, Math.floor(tokens.length / 2) + 1));
+    const helpersForChunk = [];
+    for(let h=0; h<helperCountForChunk; h++){
+      // compact: shorter helper name
+      const name = (compact ? "h" : "H") + layerIndex + (compact ? helperCounter++ : "_" + helperCounter++);
+      const val = randInt(-40 + layerIndex*2, 200 + layerIndex*3);
+      // compact: lower minTerms for helper expressions
+      const helperMin = compact ? Math.max(6, Math.floor(minTerms/8)) : Math.max(10, Math.floor(minTerms/6));
+      helperDefs.push("local " + name + " = " + makeLongExpr(val, helperMin));
+      helpersForChunk.push({name:name, value:val});
+    }
+
+    const vNames = [];
+    for(let t=0; t<tokens.length; t++){
+      vCounter++;
+      // compact: use shorter vnames
+      const vname = compact ? makeVName(vCounter) : makeVName(vCounter);
+      vNames.push(vname);
+
+      let made = false;
+      for(let attempt=0; attempt<3 && !made; attempt++){
+        if(helpersForChunk.length > 0 && Math.random() < (compact ? 0.6 : 0.7)){
+          const H = choose(helpersForChunk);
+          const C = tokens[t] - H.value;
+          if(Math.abs(C) < 10000){
+            varDefs.push("local " + vname + " = (" + H.name + " + " + C + ")");
+            made = true;
+            break;
+          }
+        }
+      }
+      if(!made){
+        // compact: lower minTerms to shrink expression
+        const vtMin = compact ? Math.max(6, Math.floor(minTerms/3)) : Math.max(12, Math.floor(minTerms/2));
+        varDefs.push("local " + vname + " = " + makeLongExpr(tokens[t], vtMin));
+      }
+    }
+
+    // decode block (we won't include comments when compact to save bytes)
+    const decode = [];
+    decode.push("for _,__v in ipairs({" + vNames.join(",") + "}) do");
+    decode.push("local token=tonumber((__v))");
+    decode.push("local m=" + keys[ci].m);
+    decode.push("local o=" + keys[ci].o);
+    decode.push("local n=(token-o)/m");
+    decode.push("local c=math.floor(n+0.5)");
+    decode.push("table.insert(__OUT,string.char(c))");
+    decode.push("end");
+    decodeBlocks.push(decode.join("\\n"));
+  }
+
+  // assemble layer script (minified if compact)
+  const lines = [];
+  if(!compact) lines.push("-- layer " + layerIndex + " auto-generated");
+  if(!compact) lines.push("-- helper defs");
+  if(helperDefs.length) lines.push(helperDefs.join("\\n"));
+  else if(!compact) lines.push("-- no helpers");
+  lines.push("local __OUT={}");
+  for(let ci=0; ci<chunkTokens.length; ci++){
+    const cnt = chunkTokens[ci].length;
+    if(cnt === 0) continue;
+    const blockVars = varDefs.slice(0, cnt);
+    varDefs.splice(0, cnt);
+    // in compact mode, do not push comment markers
+    if(!compact) lines.push("-- vars chunk " + (ci+1));
+    lines.push(blockVars.join("\\n"));
+    if(!compact) lines.push("-- decode chunk " + (ci+1));
+    lines.push(decodeBlocks[ci]);
+  }
+  lines.push("return table.concat(__OUT)");
+  const layerSource = lines.join("\\n");
+  return layerSource;
+}
+
+// ---------- top-level obfuscate with compact auto-tune ----------
+const progressFill = document.getElementById('progressFill');
+const statusEl = document.getElementById('status');
+const timeDisplay = document.getElementById('timeDisplay');
+const reductionInfo = document.getElementById('reductionInfo');
+let running = false;
+
+document.getElementById('obfBtn').addEventListener('click', startObfuscate);
+
+function startObfuscate(){
+  if(running) return;
+  const src = document.getElementById('input').value || "";
+  if(!src){ alert('Dán mã Lua gốc trước khi obfuscate'); return; }
+  const maxLayers = Math.max(1, Math.min(20, parseInt(document.getElementById('maxLayers').value) || 20));
+  const baseMinInput = Math.max(10, parseInt(document.getElementById('baseMin').value) || 80);
+  const compactRequested = document.getElementById('compactMode').checked;
+
+  // Disable UI
+  running = true;
+  document.getElementById('obfBtn').disabled = true;
+  document.getElementById('downloadBtn').disabled = true;
+  statusEl.textContent = "Trạng thái: bắt đầu...";
+  progressFill.style.width = "0%";
+  timeDisplay.textContent = "Elapsed: 0.000 s — Remaining (est): calculating...";
+  reductionInfo.textContent = "";
+
+  // We'll do an auto-tune loop (up to attempts) when compactRequested is true.
+  const attemptsMax = compactRequested ? 5 : 1;
+  let attempt = 0;
+  let bestResult = null; // {oneLine, len, elapsed, pctReduce}
+  const originalConfigBaseMin = baseMinInput;
+
+  const tAllStart = performance.now();
+  function tryOnce(compactFactor){
+    attempt++;
+    statusEl.textContent = `Trạng thái: chạy lần thử ${attempt}/${attemptsMax} (compactFactor=${compactFactor.toFixed(2)})...`;
+    progressFill.style.width = "0%";
+    timeDisplay.textContent = "Elapsed: 0.000 s — Remaining (est): calculating...";
+
+    // We'll build layers sequentially (like before) but use the compact flag and scaled minTerms
+    const chars = Array.from(src);
+    const totalLayers = Math.min(maxLayers, Math.max(1, Math.ceil(chars.length / 12)));
+
+    const tStart = performance.now();
+    let emaMs = 0.0;
+    const alpha = 0.35;
+    let layerIndex = totalLayers;
+    let inner = src;
+    let completedCount = 0;
+    let aborted = false;
+
+    function processNextLayer(){
+      if(aborted) return;
+      const thisLayer = layerIndex;
+      const before = performance.now();
+      // scale minTerms by compactFactor (lower -> shorter)
+      const depthFactor = (totalLayers - thisLayer);
+      const baseMin = Math.max(10, Math.floor(originalConfigBaseMin * Math.max(0.2, compactFactor)));
+      const minTerms = baseMin + Math.floor(depthFactor * (baseMin * 0.6)) + randInt(0, Math.floor(baseMin*0.2));
+      // build
+      let layerSource;
+      try{
+        layerSource = buildLayerFromString(inner, thisLayer, Math.max(4, minTerms), compactFactor < 0.95);
+      } catch (e){
+        aborted = true;
+        running = false;
+        document.getElementById('obfBtn').disabled = false;
+        statusEl.textContent = "Lỗi khi build layer: " + (e && e.message ? e.message : String(e));
+        return;
+      }
+      const after = performance.now();
+      const dt = after - before;
+      if(completedCount === 0) emaMs = dt; else emaMs = alpha * dt + (1-alpha) * emaMs;
+      completedCount++;
+      // set inner
+      const escaped = layerSource.replace(/\\]/g, "\\]");
+      inner = "return [[" + escaped + "]]";
+
+      // update UI
+      const completed = completedCount;
+      const pct = Math.round((completed / totalLayers) * 100);
+      progressFill.style.width = pct + "%";
+      const now = performance.now();
+      const elapsed = (now - tStart) / 1000;
+      const remainingLayers = Math.max(0, totalLayers - completed);
+      const estRemainingMs = emaMs * remainingLayers;
+      timeDisplay.textContent = "Elapsed: " + elapsed.toFixed(3) + " s — Remaining (est): " + (estRemainingMs/1000).toFixed(3) + " s";
+      statusEl.textContent = `Trạng thái: tạo lớp ${thisLayer}/${totalLayers} (lớp này ${(dt/1000).toFixed(3)} s, EMA ${(emaMs/1000).toFixed(3)} s/lớp)`;
+
+      layerIndex--;
+      if(layerIndex >= 1){
+        setTimeout(processNextLayer, 10);
+      } else {
+        // final topSource
+        setTimeout(function(){
+          const beforeTop = performance.now();
+          const topSource = buildLayerFromString(inner, 0, Math.max(4, Math.floor(originalConfigBaseMin * Math.max(0.2, compactFactor)) + 20), compactFactor < 0.95);
+          const finalRunner = "local __S=[[" + topSource.replace(/\\]\\]/g,"\\]\\]") + "]]local __F,__E=loadstring(__S)if not __F then error('top loadstring error:'..tostring(__E)) end local __R=__F() while type(__R)=='string' do local __f,__e=loadstring(__R) if not __f then error('inner loadstring error:'..tostring(__e)) end __R=__f() end if type(__R)=='function' then __R() end";
+          // further minify: collapse repeated spaces (already tight) and remove spaces around operators where safe is complex; we keep basic minify
+          const oneLine = finalRunner.replace(/\s+/g,' ').trim();
+          const afterTop = performance.now();
+          const dtTop = afterTop - beforeTop;
+          // total elapsed
+          const tEnd = performance.now();
+          const totalElapsed = (tEnd - tStart)/1000;
+          // calculate length and reduction vs original baseline (we'll compute baseline separately)
+          const len = oneLine.length;
+
+          // store candidate
+          const candidate = {oneLine, len, totalElapsed, compactFactor};
+          // compute baseline original length using default (non-compact) single run to compare
+          // We generate baseline once (first attempt attempt==1 and compactRequested true) else reuse previous baseline stored
+          finalizeCandidate(candidate);
+        }, 10);
+      }
+    } // processNextLayer
+
+    setTimeout(processNextLayer, 10);
+
+    // helper to finalize candidate after building
+    function finalizeCandidate(candidate){
+      // compute baseline if absent
+      if(!startObfuscate._baseline){
+        // build baseline (non-compact) quickly (synchronous-ish): we rebuild original config once
+        try {
+          const baselineInner = (function buildBaseline(){
+            let innerB = src;
+            const charsB = Array.from(src);
+            const totalLayersB = Math.min(maxLayers, Math.max(1, Math.ceil(charsB.length / 12)));
+            for(let layer=totalLayersB; layer>=1; layer--){
+              const depthFactor = (totalLayersB - layer);
+              const minTerms = originalConfigBaseMin + Math.floor(depthFactor * (originalConfigBaseMin * 0.6)) + 0;
+              const layerSource = buildLayerFromString(innerB, layer, Math.max(20, minTerms), false);
+              innerB = "return [[" + layerSource.replace(/\\]/g,"\\]") + "]]";
+            }
+            const topSourceB = buildLayerFromString(innerB, 0, originalConfigBaseMin + 20, false);
+            const finalRunnerB = "local __S=[[" + topSourceB.replace(/\\]\\]/g,"\\]\\]") + "]] local __F,__E = loadstring(__S) if not __F then error('top loadstring error:'..tostring(__E)) end local __R = __F() while type(__R) == 'string' do local __f,__e = loadstring(__R) if not __f then error('inner loadstring error:'..tostring(__e)) end __R = __f() end if type(__R) == 'function' then __R() end";
+            const oneLineB = finalRunnerB.replace(/\s+/g,' ').trim();
+            return oneLineB;
+          })();
+          startObfuscate._baseline = {oneLine: baselineInner, len: baselineInner.length};
+        } catch(e){
+          // baseline failed (shouldn't), just set baseline len to candidate len as fallback
+          startObfuscate._baseline = {oneLine: candidate.oneLine, len: candidate.len};
+        }
+      }
+
+      const baselineLen = startObfuscate._baseline.len;
+      const pctReduce = (1 - (candidate.len / baselineLen)) * 100;
+      // record best
+      if(!bestResult || candidate.len < bestResult.len){
+        bestResult = { ...candidate, pctReduce };
+      }
+
+      // Update UI for this attempt
+      const tNow = performance.now();
+      const globalElapsed = (tNow - tAllStart)/1000;
+      statusEl.textContent = `Lần ${attempt}/${attemptsMax} hoàn tất: len=${candidate.len}, giảm ${pctReduce.toFixed(2)}% (tổng ${candidate.totalElapsed.toFixed(3)} s). Tổng thời gian chạy: ${globalElapsed.toFixed(3)} s.`;
+      reductionInfo.textContent = `Baseline length: ${baselineLen}. Candidate length: ${candidate.len}. Giảm: ${pctReduce.toFixed(2)}%.`;
+
+      // decide continue or stop
+      const want50 = pctReduce >= 50 - 0.5; // allow small epsilon 0.5%
+      if(want50 || attempt >= attemptsMax){
+        // choose bestResult to show
+        document.getElementById('output').value = bestResult.oneLine;
+        reductionInfo.textContent = `Hoàn tất. Best: len=${bestResult.len}, giảm ${bestResult.pctReduce.toFixed(2)}% (compactFactor=${bestResult.compactFactor.toFixed(2)}). Baseline=${baselineLen}.`;
+        document.getElementById('obfBtn').disabled = false;
+        document.getElementById('downloadBtn').disabled = false;
+        progressFill.style.width = "100%";
+        timeDisplay.textContent = `Elapsed: ${bestResult.totalElapsed.toFixed(3)} s — Remaining (est): 0.000 s`;
+        running = false;
+      } else {
+        // try with stronger compact (reduce factor)
+        // reduce compactFactor multiplicatively
+        const nextFactor = Math.max(0.2, (attempt === 1 ? 0.6 : (startObfuscate._lastFactor || 0.5)) * 0.6);
+        startObfuscate._lastFactor = nextFactor;
+        setTimeout(function(){ tryOnce(nextFactor); }, 40);
+      }
+    } // finalizeCandidate
+  } // tryOnce
+
+  // start first attempt: if compactRequested start with factor 0.8 else 1.0
+  const initialFactor = compactRequested ? 0.8 : 1.0;
+  startObfuscate._lastFactor = initialFactor;
+  tryOnce(initialFactor);
+}
+
+// ---------- Upload / Download handlers ----------
+document.getElementById('fileInput').addEventListener('change', function(evt){
+  const f = evt.target.files && evt.target.files[0];
+  if(!f) return;
+  const reader = new FileReader();
+  reader.onload = function(e){
+    document.getElementById('input').value = e.target.result || "";
+  };
+  reader.onerror = function(){
+    alert('Không thể đọc file');
+  };
+  reader.readAsText(f);
+});
+
+function downloadOutput(){
+  const out = document.getElementById('output').value || "";
+  if(!out){
+    alert('Chưa có kết quả để download');
+    return;
+  }
+  const blob = new Blob([out], {type: 'text/plain;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'obfuscated.lua';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(function(){
+    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+  }, 150);
+}
+</script>
+</body>
+</html>
