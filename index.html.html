@@ -1,0 +1,301 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>TrieuUploader — Upload .lua/.txt → GitHub</title>
+<style>
+  :root{color-scheme:light}
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;background:#fff;color:#000;margin:18px;max-width:760px}
+  h1{font-size:20px;margin:0 0 8px}
+  p.hint{color:#444;margin:6px 0 12px;font-size:14px}
+  label{display:block;font-weight:600;margin-top:10px}
+  .row{display:flex;gap:8px;flex-wrap:wrap}
+  input[type=text], input[type=file], button, textarea {font-size:15px;padding:8px;border-radius:8px;border:1px solid #ccc}
+  input[type=text]{width:100%;box-sizing:border-box}
+  input[type=file]{padding:6px}
+  button.main{background:#1a73e8;color:#fff;border:none;padding:10px 14px;border-radius:8px;cursor:pointer}
+  button.ghost{background:#f1f1f1;color:#111;border:1px solid #ddd;cursor:pointer}
+  button:disabled{opacity:.6;cursor:not-allowed}
+  .hint-small{font-size:13px;color:#555;margin-top:6px}
+  #status{margin-top:12px;padding:10px;background:#f9f9f9;border-radius:8px;border:1px solid #eee}
+  textarea{width:100%;box-sizing:border-box;border-radius:8px;height:68px}
+  .error{border-color:#c62828;background:#fff0f0}
+  .used-list{margin-top:12px;padding:10px;border-radius:8px;border:1px solid #eee;background:#fafafa}
+  .used-item{display:flex;align-items:center;justify-content:space-between;padding:6px 8px;border-radius:6px;margin-bottom:6px;background:#fff;border:1px solid #f0f0f0}
+  .used-item .name{font-family:monospace}
+  .mini{font-size:13px;color:#666}
+  .actions{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+  .small-btn{padding:6px 8px;border-radius:6px;border:1px solid #ddd;background:#fff;cursor:pointer}
+  footer{margin-top:18px;font-size:13px;color:#666}
+  @media (max-width:520px){
+    .row{flex-direction:column}
+  }
+</style>
+</head>
+<body>
+  <h1>TrieuUploader — Upload .lua/.txt → GitHub</h1>
+  <p class="hint">Chỉ cần nhập <strong>Token</strong> và <strong>Tên script</strong>. File script chọn ở nút "Chọn file". Các thông tin khác (owner/repo/branch/path) đã cố định cho repo của bạn.</p>
+
+  <label>Personal Access Token (PAT)</label>
+  <input id="token" type="text" placeholder="ghp_xxx... (sẽ lưu vào localStorage)">
+  <div class="actions">
+    <button id="clearToken" class="ghost">Xóa token đã lưu</button>
+    <div class="mini" style="align-self:center;margin-left:8px">Token cần scope: <strong>repo</strong></div>
+  </div>
+
+  <label>Tên script (ví dụ: autoFarm.lua)</label>
+  <input id="scriptName" type="text" placeholder="ví dụ: autoFarm.lua">
+
+  <label>Chọn file (.lua hoặc .txt)</label>
+  <input id="fileInput" type="file" accept=".lua,.txt,text/plain">
+
+  <div class="row" style="margin-top:10px">
+    <button id="uploadBtn" class="main">Upload</button>
+    <button id="copyLastRaw" class="ghost" disabled>Copy Raw Link</button>
+    <button id="copyLastSnippet" class="ghost" disabled>Copy Loadstring</button>
+  </div>
+
+  <div id="status">Trạng thái: chờ</div>
+
+  <label style="margin-top:12px">Raw URL:</label>
+  <textarea id="rawUrl" readonly></textarea>
+
+  <label style="margin-top:8px">Lua snippet:</label>
+  <textarea id="snippet" readonly></textarea>
+
+  <div style="margin-top:14px">
+    <label>Danh sách tên script đã upload (click tên để copy link)</label>
+    <div id="usedList" class="used-list"></div>
+  </div>
+
+  <footer>
+    <div>Repo cố định: <strong>trieu1082 / Trieu</strong> — branch: <strong>main</strong> — path: <strong>scripts</strong></div>
+    <div style="margin-top:6px">Mẹo: nếu gặp <code>Not Found</code>, kiểm tra token (scope `repo`) hoặc đảm bảo bạn có quyền push lên repo.</div>
+  </footer>
+
+<script>
+(function(){
+  // CONFIG (cố định)
+  const OWNER = "trieu1082";
+  const REPO  = "Trieu";
+  const BRANCH = "main";
+  const PATH = "scripts"; // thư mục lưu file trong repo
+
+  // DOM
+  const tokenEl = document.getElementById('token');
+  const nameEl = document.getElementById('scriptName');
+  const fileEl = document.getElementById('fileInput');
+  const statusEl = document.getElementById('status');
+  const uploadBtn = document.getElementById('uploadBtn');
+  const rawEl = document.getElementById('rawUrl');
+  const snippetEl = document.getElementById('snippet');
+  const usedListEl = document.getElementById('usedList');
+  const clearTokenBtn = document.getElementById('clearToken');
+  const copyRawBtn = document.getElementById('copyLastRaw');
+  const copySnippetBtn = document.getElementById('copyLastSnippet');
+
+  // localStorage keys
+  const KEY_TOKEN = 'trieu_pat';
+  const KEY_NAMES = 'trieu_used_names';
+
+  // load saved
+  tokenEl.value = localStorage.getItem(KEY_TOKEN) || '';
+  let usedNames = JSON.parse(localStorage.getItem(KEY_NAMES) || '[]');
+
+  // helpers
+  function setStatus(msg, isError){
+    statusEl.textContent = 'Trạng thái: ' + msg;
+    statusEl.style.color = isError ? '#b00020' : '#111';
+  }
+  function utf8_to_b64(str){ return btoa(unescape(encodeURIComponent(str))); }
+
+  function encodePathSegments(path){
+    // split by /, encode each part, join
+    return path.split('/').map(encodeURIComponent).join('/');
+  }
+
+  function buildRawUrl(filename){
+    // https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path(if any)}/{filename}
+    const p = PATH ? PATH.replace(/^\/+|\/+$/g,'') + '/' : '';
+    // filename might contain spaces etc; use encodeURI for filename part
+    return `https://raw.githubusercontent.com/${OWNER}/${REPO}/${BRANCH}/${p}${encodeURIComponent(filename)}`;
+  }
+
+  function apiContentsUrl(filepath){
+    // Build API endpoint correctly encoding each path segment
+    const seg = encodePathSegments(filepath);
+    return `https://api.github.com/repos/${OWNER}/${REPO}/contents/${seg}`;
+  }
+
+  function refreshUsedList(){
+    usedListEl.innerHTML = '';
+    if(usedNames.length === 0){
+      usedListEl.innerHTML = '<div class="mini">Chưa có script nào upload.</div>';
+      return;
+    }
+    usedNames.slice().reverse().forEach(name=>{
+      const row = document.createElement('div');
+      row.className = 'used-item';
+      const left = document.createElement('div');
+      left.className = 'name';
+      left.textContent = name;
+      const right = document.createElement('div');
+      right.style.display='flex';
+      right.style.gap='6px';
+      const copyLinkBtn = document.createElement('button');
+      copyLinkBtn.className = 'small-btn';
+      copyLinkBtn.textContent = 'Copy Link';
+      copyLinkBtn.addEventListener('click', ()=>{
+        const raw = buildRawUrl(name);
+        navigator.clipboard.writeText(raw);
+        setStatus('Đã copy raw link: ' + name,false);
+      });
+      const copySnippetBtn = document.createElement('button');
+      copySnippetBtn.className = 'small-btn';
+      copySnippetBtn.textContent = 'Copy Snippet';
+      copySnippetBtn.addEventListener('click', ()=>{
+        const s = `loadstring(game:HttpGet("${buildRawUrl(name)}", true))()`;
+        navigator.clipboard.writeText(s);
+        setStatus('Đã copy loadstring cho: ' + name,false);
+      });
+      right.appendChild(copyLinkBtn);
+      right.appendChild(copySnippetBtn);
+      row.appendChild(left);
+      row.appendChild(right);
+      usedListEl.appendChild(row);
+    });
+  }
+
+  refreshUsedList();
+
+  // validate name live
+  nameEl.addEventListener('input', ()=>{
+    const v = nameEl.value.trim();
+    if(!v) { nameEl.classList.remove('error'); return; }
+    if(usedNames.includes(v)){
+      nameEl.classList.add('error');
+      setStatus('Tên script đã được dùng — chọn tên khác.', true);
+    } else {
+      nameEl.classList.remove('error');
+      setStatus('Trạng thái: chờ', false);
+    }
+  });
+
+  clearTokenBtn.addEventListener('click', ()=>{
+    localStorage.removeItem(KEY_TOKEN);
+    tokenEl.value = '';
+    setStatus('Token đã xóa khỏi localStorage.', false);
+  });
+
+  // Copy last raw/snippet buttons
+  copyRawBtn.addEventListener('click', ()=>{
+    if(!rawEl.value) return;
+    navigator.clipboard.writeText(rawEl.value);
+    setStatus('Đã copy raw link.', false);
+  });
+  copySnippetBtn.addEventListener('click', ()=>{
+    if(!snippetEl.value) return;
+    navigator.clipboard.writeText(snippetEl.value);
+    setStatus('Đã copy loadstring.', false);
+  });
+
+  // upload logic
+  uploadBtn.addEventListener('click', async ()=>{
+    const token = tokenEl.value.trim();
+    const name = nameEl.value.trim();
+    const file = fileEl.files && fileEl.files[0];
+
+    // basic validation
+    if(!token){ setStatus('Cần nhập token trước khi upload.', true); tokenEl.classList.add('error'); return; }
+    tokenEl.classList.remove('error');
+
+    if(!name){ setStatus('Tên script không được để trống.', true); nameEl.classList.add('error'); return; }
+    if(usedNames.includes(name)){ setStatus('Tên script đã tồn tại — đổi tên.', true); nameEl.classList.add('error'); return; }
+    nameEl.classList.remove('error');
+
+    if(!file){ setStatus('Chọn file .lua hoặc .txt để upload.', true); return; }
+
+    // save token locally
+    try{ localStorage.setItem(KEY_TOKEN, token); } catch(e){ console.warn('localStorage failed', e); }
+
+    setStatus('Đang đọc file...', false);
+    const reader = new FileReader();
+    reader.onload = async (ev) => {
+      const text = ev.target.result;
+      // guard filesize
+      if(text.length > 1024*512){ // 512KB
+        if(!confirm('File lớn hơn 512KB — có thể bị lỗi upload. Tiếp tục?')) { setStatus('Upload hủy do file quá lớn.', true); return; }
+      }
+      const contentB64 = utf8_to_b64(text);
+      const filepath = (PATH ? PATH.replace(/^\/+|\/+$/g,'') + '/' : '') + name; // e.g. scripts/auto.lua
+
+      setStatus('Đang upload tới GitHub...', false);
+      uploadBtn.disabled = true;
+
+      try{
+        const apiUrl = apiContentsUrl(filepath);
+        const body = {
+          message: `Add ${name} via TrieuUploader`,
+          content: contentB64,
+          branch: BRANCH
+        };
+
+        const res = await fetch(apiUrl, {
+          method: 'PUT',
+          headers: {
+            'Authorization': 'token ' + token,
+            'Accept': 'application/vnd.github.v3+json',
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(body)
+        });
+
+        const j = await res.json();
+
+        if(!res.ok){
+          // common helpful handling
+          if(res.status === 401 || res.status === 403){
+            setStatus(`Lỗi ${res.status}: Token sai hoặc thiếu quyền. (cần scope "repo")`, true);
+          } else if(res.status === 404){
+            setStatus(`Lỗi 404: Không tìm thấy repo/branch hoặc bạn không có quyền (repo private & token thiếu quyền). Kiểm tra OWNER/REPO/BRANCH.`, true);
+          } else {
+            const msg = j && j.message ? j.message : `HTTP ${res.status}`;
+            setStatus('Upload thất bại: ' + msg, true);
+          }
+          console.error('GitHub API error', res.status, j);
+          uploadBtn.disabled = false;
+          return;
+        }
+
+        // success
+        const rawUrl = buildRawUrl(name);
+        rawEl.value = rawUrl;
+        snippetEl.value = `loadstring(game:HttpGet("${rawUrl}", true))()`;
+        copyRawBtn.disabled = false;
+        copySnippetBtn.disabled = false;
+
+        // save name to local history
+        usedNames.push(name);
+        try{ localStorage.setItem(KEY_NAMES, JSON.stringify(usedNames)); } catch(e){ console.warn('save names failed', e); }
+        refreshUsedList();
+
+        setStatus('✅ Upload thành công!', false);
+      } catch(err){
+        console.error(err);
+        setStatus('Lỗi khi gọi GitHub API: ' + err.message, true);
+      } finally {
+        uploadBtn.disabled = false;
+      }
+    };
+    reader.onerror = () => {
+      setStatus('Không thể đọc file.', true);
+    };
+
+    reader.readAsText(file);
+  });
+
+})();
+</script>
+</body>
+</html>
